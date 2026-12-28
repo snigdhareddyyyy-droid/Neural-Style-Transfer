@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
 import argparse
 import time
 import math
-import glob
 import numpy as np
 from PIL import Image, ImageFilter
 import tensorflow as tf
 from tensorflow import keras
 from tensorflow.keras.applications import vgg19
-from tensorflow.image import ssim
 try:
     from skimage.exposure import match_histograms
     SKIMAGE = True
@@ -42,7 +39,11 @@ LAYER_WEIGHTS = {
 SAVE_EVERY_DEFAULT = 100
 PROGRESS_GRID_DEFAULT = 3 
 
-FALLBACK_UPLOADED_CONTENT = "/mnt/data/ee68c70c-379c-4e92-bceb-c320aa3db861.png"
+SSIM_WEIGHT = 0.6
+
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONTENT = os.path.join(PROJECT_DIR, "dataset", "gentlecat.png")
+DEFAULT_STYLE = os.path.join(PROJECT_DIR, "dataset", "abstraction.jpg")
 
 def get_result_image_size(image_path, result_height):
     image_width, image_height = keras.preprocessing.image.load_img(image_path).size
@@ -126,14 +127,6 @@ def compute_content_loss(content_features, combination_features):
     generated_image = combination_features[CONTENT_LAYER_NAME]
     return tf.reduce_sum(tf.square(generated_image - original_image)) / 2.0
 
-def compute_style_loss(style_features, combination_features, combination_size):
-    loss_style = 0.0
-    for layer_name in STYLE_LAYER_NAMES:
-        style_feature = style_features[layer_name][0]
-        combination_feature = combination_features[layer_name][0]
-        loss_style += style_loss(style_feature, combination_feature, combination_size) / len(STYLE_LAYER_NAMES)
-    return loss_style
-
 def compute_style_loss_weighted(style_features, comb_features, comb_size):
     loss_style = 0.0
     for layer_name in STYLE_LAYER_NAMES:
@@ -144,20 +137,24 @@ def compute_style_loss_weighted(style_features, comb_features, comb_size):
         loss_style += w * base
     total_w = sum(LAYER_WEIGHTS.get(l,1.0) for l in STYLE_LAYER_NAMES)
     return loss_style / (total_w + 1e-12)
+
 def resize_mask_to_feature(mask_tensor, feat_shape):
     """Resize mask_tensor (1,H,W,1) to feature spatial shape (h_feat, w_feat) as (1,h_feat,w_feat,1)."""
     h_feat, w_feat = feat_shape
     resized = tf.image.resize(mask_tensor, (h_feat, w_feat), method='bilinear')
     return resized  # shape (1, h_feat, w_feat, 1)
 
-def style_loss_raw(style_features, combination_features):
-    """Calculates the raw squared Gram Matrix distance (S-C)^2 before normalization."""
-    S = gram_matrix(style_features)
-    C = gram_matrix(combination_features)
-    return tf.reduce_sum(tf.square(S - C))
-
 def compute_style_loss_mixed(styleA_feats, styleB_feats, comb_feats, comb_size, mask_tensor):
+    """Two-style loss: style A inside the mask, style B outside it.
+
+    Each side is normalised by its own active area rather than the whole image,
+    so a style covering a small region keeps a useful gradient.
+    """
     loss_style = 0.0
+    coverage = tf.reduce_mean(mask_tensor)
+    # Floor the area at 1 pixel so an all-black or all-white mask cannot divide by zero.
+    areaA = tf.maximum(coverage * comb_size, 1.0)
+    areaB = tf.maximum((1.0 - coverage) * comb_size, 1.0)
     for layer_name in STYLE_LAYER_NAMES:
         styleA_f = styleA_feats[layer_name][0]   # (Hf,Wf,C)
         styleB_f = styleB_feats[layer_name][0]
@@ -177,8 +174,8 @@ def compute_style_loss_mixed(styleA_feats, styleB_feats, comb_feats, comb_size, 
         combA_masked   = comb_f   * m_feat3
         combB_masked   = comb_f   * (1.0 - m_feat3)
 
-        baseA = style_loss(styleA_masked, combA_masked, comb_size)
-        baseB = style_loss(styleB_masked, combB_masked, comb_size)
+        baseA = style_loss(styleA_masked, combA_masked, areaA)
+        baseB = style_loss(styleB_masked, combB_masked, areaB)
 
         w = LAYER_WEIGHTS.get(layer_name, 1.0)
         loss_style += w * (baseA + baseB)
@@ -207,18 +204,15 @@ def adaptive_tv(generated, iter_idx, total_iters, base_tv=1e-5):
     return base_tv * factor * total_variation_loss(generated)
 
 def compute_loss(feature_extractor, combination_image, content_features, style_features,
-                 iter_idx=None, total_iters=None, styleB_features=None, mask_tensor=None):
+                 content_tensor, iter_idx, total_iters, styleB_features=None, mask_tensor=None,
+                 content_weight=CONTENT_WEIGHT, style_weight=STYLE_WEIGHT):
     combination_features = feature_extractor(combination_image)
 
     # content loss
     loss_content = compute_content_loss(content_features, combination_features)
 
-    # adaptive style weight schedule
-    if iter_idx is not None and total_iters is not None and total_iters > 0:
-        ramp = (iter_idx / float(total_iters)) ** 0.8
-        style_w = STYLE_WEIGHT * ramp
-    else:
-        style_w = STYLE_WEIGHT
+    # ramp the style weight up over the run
+    style_w = style_weight * (iter_idx / float(total_iters)) ** 0.8
 
     # style loss: normal single-style or mixed two-style using mask
     if styleB_features is not None and mask_tensor is not None:
@@ -229,15 +223,12 @@ def compute_loss(feature_extractor, combination_image, content_features, style_f
         loss_style = compute_style_loss_weighted(style_features, combination_features,
                                                  combination_image.shape[1] * combination_image.shape[2])
 
-    loss_ssim = ssim_loss(_CONTENT_TENSOR_GLOBAL, combination_image) if '_CONTENT_TENSOR_GLOBAL' in globals() else 0.0
+    loss_ssim = ssim_loss(content_tensor, combination_image)
+    loss_tv = adaptive_tv(combination_image, iter_idx, total_iters, base_tv=1e-5)
 
-    loss_tv = adaptive_tv(combination_image, iter_idx if iter_idx is not None else 0,
-                          total_iters if total_iters is not None else 1, base_tv=1e-5)
+    return content_weight * loss_content + style_w * loss_style + SSIM_WEIGHT * loss_ssim + loss_tv
 
-    return CONTENT_WEIGHT * loss_content + style_w * loss_style + 0.6 * loss_ssim + loss_tv
-
-def make_progress_montage(intermediate_pattern, grid_size=3, thumb_size=(256,256), out_path="result/progress.png"):
-    files = sorted(glob.glob(intermediate_pattern))
+def make_progress_montage(files, grid_size=3, thumb_size=(256,256), out_path="result/progress.png"):
     if not files:
         return None
     n = grid_size * grid_size
@@ -278,30 +269,33 @@ def format_time(seconds):
 def run_optimization_on_tensors(feature_extractor, generated_var, content_features, style_features,
                                 optimizer, iters, print_every=10, save_every=0, result_height=None, result_width=None,
                                 save_prefix=None, show_progress=False, progress_grid=3,
-                                styleB_features=None, mask_tensor=None):
+                                styleB_features=None, mask_tensor=None, content_tensor=None,
+                                content_weight=CONTENT_WEIGHT, style_weight=STYLE_WEIGHT):
 
+    # Create the optimizer's variables up front; tf.function may not create them while running.
+    optimizer.build([generated_var])
+
+    @tf.function
+    def train_step(step):
+        with tf.GradientTape() as tape:
+            loss = compute_loss(
+                feature_extractor, generated_var, content_features, style_features,
+                content_tensor=content_tensor, iter_idx=step, total_iters=iters,
+                styleB_features=styleB_features, mask_tensor=mask_tensor,
+                content_weight=content_weight, style_weight=style_weight,
+            )
+        grads = tape.gradient(loss, generated_var)
+        grads = grads / (tf.math.reduce_std(grads) + 1e-8)
+        optimizer.apply_gradients([(grads, generated_var)])
+        generated_var.assign(tf.clip_by_value(generated_var, -150.0, 150.0))
+        return loss
+
+    saved_files = []
     start_time = time.time()
 
     for i in range(1, iters + 1):
 
-        with tf.GradientTape() as tape:
-            loss = compute_loss(
-                feature_extractor,
-                generated_var,
-                content_features,
-                style_features,
-                iter_idx=i,
-                total_iters=iters,
-                styleB_features=styleB_features,
-                mask_tensor=mask_tensor
-            )
-
-        grads = tape.gradient(loss, generated_var)
-        grads = grads / (tf.math.reduce_std(grads) + 1e-8)
-
-        optimizer.apply_gradients([(grads, generated_var)])
-        generated_var.assign(tf.clip_by_value(generated_var, -150.0, 150.0))
-
+        loss = train_step(tf.constant(i, dtype=tf.float32))
 
         if i % print_every == 0 or i == iters:
             elapsed = time.time() - start_time
@@ -322,14 +316,14 @@ def run_optimization_on_tensors(feature_extractor, generated_var, content_featur
             if save_prefix and result_height and result_width:
                 fname = os.path.join(save_prefix, f"generated_at_iter_{i}.png")
                 save_result(generated_var, result_height, result_width, fname)
+                saved_files.append(fname)
                 print(f"    Saved intermediate -> {fname}", flush=True)
 
             # montage
             if show_progress and save_prefix:
                 try:
-                    montage_in = os.path.join(save_prefix, "generated_at_iter_*.png")
                     montage_out = os.path.join(save_prefix, "progress.png")
-                    make_progress_montage(montage_in, grid_size=progress_grid, thumb_size=(256,256), out_path=montage_out)
+                    make_progress_montage(saved_files, grid_size=progress_grid, thumb_size=(256,256), out_path=montage_out)
                     print(f"    Updated progress montage -> {montage_out}", flush=True)
                 except Exception as e:
                     print(f"    Warning: could not update progress montage: {e}", flush=True)
@@ -337,9 +331,8 @@ def run_optimization_on_tensors(feature_extractor, generated_var, content_featur
 
     if show_progress and save_prefix:
         try:
-            montage_in = os.path.join(save_prefix, "generated_at_iter_*.png")
             montage_out = os.path.join(save_prefix, "progress.png")
-            make_progress_montage(montage_in, grid_size=progress_grid, thumb_size=(256,256), out_path=montage_out)
+            make_progress_montage(saved_files, grid_size=progress_grid, thumb_size=(256,256), out_path=montage_out)
             print(f"Final montage saved -> {montage_out}", flush=True)
         except Exception as e:
             print(f"Warning: could not update final montage: {e}", flush=True)
@@ -348,7 +341,8 @@ def run_optimization_on_tensors(feature_extractor, generated_var, content_featur
 
 def stylize_with_mask(content_path, style_path, mask_path, model, base_optimizer,
                       full_iters=200, region_iters=500, init="content", feather_radius=15,
-                      result_height=None, result_width=None, output_dir="result", show_progress=False, progress_grid=3, save_every=50):
+                      result_height=None, result_width=None, output_dir="result", show_progress=False, progress_grid=3, save_every=50,
+                      print_every=20, content_weight=CONTENT_WEIGHT, style_weight=STYLE_WEIGHT):
     os.makedirs(output_dir, exist_ok=True)
 
     content_tensor_full = preprocess_image(content_path, result_height, result_width)
@@ -365,10 +359,12 @@ def stylize_with_mask(content_path, style_path, mask_path, model, base_optimizer
     content_features_full = model(content_tensor_full)
     style_features_full = model(style_tensor_full)
     generated_full = run_optimization_on_tensors(model, generated_full, content_features_full, style_features_full,
-                                                 base_optimizer, full_iters, print_every=20,
+                                                 base_optimizer, full_iters, print_every=print_every,
                                                  result_height=result_height, result_width=result_width,
                                                  save_prefix=output_dir if save_every else None, save_every=save_every,
-                                                 show_progress=show_progress, progress_grid=progress_grid)
+                                                 show_progress=show_progress, progress_grid=progress_grid,
+                                                 content_tensor=content_tensor_full,
+                                                 content_weight=content_weight, style_weight=style_weight)
 
     full_img_arr = deprocess_image(generated_full, result_height, result_width)
     full_pil = Image.fromarray(full_img_arr).convert("RGB")
@@ -420,10 +416,13 @@ def stylize_with_mask(content_path, style_path, mask_path, model, base_optimizer
     print("Running region stylization (high detail) on the cropped area...", flush=True)
     generated_region = run_optimization_on_tensors(model, generated_region,
                                                    content_features_region, style_features_region,
-                                                   region_optimizer, region_iters, print_every=20,
+                                                   region_optimizer, region_iters, print_every=print_every,
                                                    result_height=crop_h, result_width=crop_w,
-                                                   save_prefix=output_dir if save_every else None, save_every=save_every,
-                                                   show_progress=show_progress, progress_grid=progress_grid)
+                                                   save_prefix=os.path.join(output_dir, "region") if save_every else None,
+                                                   save_every=save_every,
+                                                   show_progress=show_progress, progress_grid=progress_grid,
+                                                   content_tensor=content_tensor_region,
+                                                   content_weight=content_weight, style_weight=style_weight)
 
     region_img_arr = deprocess_image(generated_region, crop_h, crop_w)
     region_pil = Image.fromarray(region_img_arr).convert("RGB")
@@ -457,28 +456,18 @@ def load_boundary_mask(mask_path, target_h, target_w, feather=15):
 
 
 def run_style_transfer_cli(args):
-    path = os.path.abspath(os.getcwd())
-    dataset_dir = os.path.join(path, "dataset")
-    os.makedirs(dataset_dir, exist_ok=True)
-    content_fname = "gentlecat.png"
-    style_fname = "abstraction.jpg"
-    content_local_path = os.path.join(dataset_dir, content_fname)
-    style_local_path = os.path.join(dataset_dir, style_fname)
-
-    if os.path.exists(FALLBACK_UPLOADED_CONTENT):
-        content_local_path = FALLBACK_UPLOADED_CONTENT
-
-
-    result_height, result_width = get_result_image_size(content_local_path, RESIZE_HEIGHT)
+    result_height, result_width = get_result_image_size(args.content, RESIZE_HEIGHT)
     print("result resolution: (%d, %d)" % (result_height, result_width), flush=True)
 
-    content_tensor = preprocess_image(content_local_path, result_height, result_width)
-    style_tensor = preprocess_image(style_local_path, result_height, result_width)
+    content_tensor = preprocess_image(args.content, result_height, result_width)
+    style_tensor = preprocess_image(args.style, result_height, result_width)
 
     if args.init == "content":
         init_arr = tf.identity(content_tensor)
+    elif args.init == "style":
+        init_arr = tf.identity(style_tensor)
     else:
-        init_arr = tf.random.uniform(style_tensor.shape, dtype=tf.float32, minval=-20.0, maxval=20.0)
+        init_arr = tf.random.uniform(content_tensor.shape, dtype=tf.float32, minval=-20.0, maxval=20.0)
     generated_image = tf.Variable(init_arr)
 
     model = get_model()
@@ -489,112 +478,92 @@ def run_style_transfer_cli(args):
     styleB_features = None
     mask_tensor = None
 
-    try:
-        use_two = input("Enable two-style blending (mask inside=styleA, outside=styleB)? (y/N): ").strip().lower().startswith('y')
-    except Exception:
-        # non-interactive environment -> default to CLI flag
-        use_two = getattr(args, "two_styles", False)
+    if args.two_styles:
+        styleB_features = model(preprocess_image(args.styleB, result_height, result_width))
+        mask_tensor = load_boundary_mask(args.boundary_mask, result_height, result_width,
+                                         feather=args.boundary_feather)
+        print("Two-style mode: styleA=%s styleB=%s mask=%s" % (args.style, args.styleB, args.boundary_mask))
 
-    if use_two:
-        styleA_path = args.styleA if hasattr(args, "styleA") and args.styleA else style_local_path
-        styleB_path = args.styleB if hasattr(args, "styleB") and args.styleB else input("Path to style B (outside mask): ").strip()
+    generated_image = run_optimization_on_tensors(
+        model, generated_image, content_features, style_features,
+        optimizer, args.iters, print_every=args.print_every,
+        save_every=args.save_every,
+        result_height=result_height, result_width=result_width,
+        save_prefix=args.output_dir if args.save_every else None,
+        show_progress=args.show_progress, progress_grid=args.progress_grid,
+        styleB_features=styleB_features, mask_tensor=mask_tensor, content_tensor=content_tensor,
+        content_weight=args.content_weight, style_weight=args.style_weight)
 
-        if not styleB_path or not os.path.exists(styleB_path):
-            raise FileNotFoundError("styleB path is required and must exist when using two-style mode.")
-
-        if styleA_path != style_local_path:
-            styleA_tensor = preprocess_image(styleA_path, result_height, result_width)
-            style_features = model(styleA_tensor)  # override style_features to be styleA
-        else:
-            pass
-
-        styleB_tensor = preprocess_image(styleB_path, result_height, result_width)
-        styleB_features = model(styleB_tensor)
-
-        bm_path = args.boundary_mask if hasattr(args, "boundary_mask") and args.boundary_mask else input("Path to boundary mask (white=inside styleA): ").strip()
-        if not bm_path or not os.path.exists(bm_path):
-            raise FileNotFoundError("boundary mask path is required for two-style mode and must exist.")
-
-        mask_tensor = load_boundary_mask(bm_path, result_height, result_width, feather=getattr(args, "boundary_feather", 20))
-        print("Two-style mode: styleA=%s styleB=%s mask=%s" % (styleA_path, styleB_path, bm_path))
-
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    start_time = time.time()
-    global _CONTENT_TENSOR_GLOBAL
-    _CONTENT_TENSOR_GLOBAL = content_tensor  # content_tensor is VGG-preprocessed pixel tensor (1,H,W,3)
-
-    generated_image = run_optimization_on_tensors(model, generated_image, content_features, style_features,
-                                              optimizer, args.iters, print_every=args.print_every,
-                                              save_every=args.save_every,
-                                              result_height=result_height, result_width=result_width,
-                                              save_prefix=args.output_dir if args.save_every else None,
-                                              show_progress=args.show_progress, progress_grid=args.progress_grid,
-                                              styleB_features=styleB_features, mask_tensor=mask_tensor)
-
-    final_name = os.path.join(args.output_dir, f"result_{args.iters}_cw{CONTENT_WEIGHT}_sw{STYLE_WEIGHT}.png")
-    color_preserve_final_and_save(generated_image, result_height, result_width, final_name, content_path=content_local_path)
+    final_name = os.path.join(args.output_dir, f"result_{args.iters}_cw{args.content_weight}_sw{args.style_weight}.png")
+    color_preserve_final_and_save(generated_image, result_height, result_width, final_name, content_path=args.content)
     print(f"Done. Final result saved to: {final_name}", flush=True)
-    if args.show_progress:
-        print(f"Progress montage saved to: {os.path.join(args.output_dir, 'progress.png')}", flush=True)
 
-def parse_args():
-    p = argparse.ArgumentParser(description="Neural Style Transfer with optional mask-guided refinement and progress montage")
-    p.add_argument("--iters", type=int, default=NUM_ITER, help="Number of optimization iterations for full run")
-    p.add_argument("--output-dir", type=str, default="result", help="Directory to save generated images")
-    p.add_argument("--save-every", type=int, default=SAVE_EVERY_DEFAULT, help="Save intermediate image every N iterations (0 to disable)")
-    p.add_argument("--print-every", type=int, default=10, help="Print loss every N iterations")
-    p.add_argument("--init", choices=["content", "random", "noise", "hybrid"], default="content",
-                   help="Initialization for generated image")
-    p.add_argument("--mask", type=str, default=None, help="Path to binary mask image (white=region to stylize)")
-    p.add_argument("--region-iters", type=int, default=500, help="Iterations for the masked region (higher for better quality)")
-    p.add_argument("--full-iters", type=int, default=200, help="Iterations for the full-image quick stylize (coarse)")
-    p.add_argument("--feather", type=int, default=15, help="Feather radius (pixels) for mask blending")
-    p.add_argument("--quick", action="store_true", help="Quick preview mode (low iters)")
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Neural Style Transfer with mask-guided refinement and two-style blending")
+    p.add_argument("--content", default=DEFAULT_CONTENT, help="Path to the content image")
+    p.add_argument("--style", "--styleA", dest="style", default=DEFAULT_STYLE,
+                   help="Path to the style image (style A, inside the mask, in two-style mode)")
+    p.add_argument("--output-dir", default="outputs", help="Directory to save generated images")
+    p.add_argument("--iters", type=int, default=NUM_ITER, help="Number of optimization iterations")
+    p.add_argument("--init", choices=["content", "style", "random"], default="content",
+                   help="Initialization for the generated image")
     p.add_argument("--style-weight", type=float, default=STYLE_WEIGHT, help="Style weight (beta)")
     p.add_argument("--content-weight", type=float, default=CONTENT_WEIGHT, help="Content weight (alpha)")
-    p.add_argument("--show-progress", action="store_true", help="Save & update a progress montage (result/progress.png) each time intermediate images are saved")
+    p.add_argument("--quick", action="store_true", help="Quick preview mode (low iters)")
+    p.add_argument("--print-every", type=int, default=10, help="Print loss every N iterations")
+    p.add_argument("--save-every", type=int, default=SAVE_EVERY_DEFAULT,
+                   help="Save intermediate image every N iterations (0 to disable)")
+    p.add_argument("--show-progress", action="store_true",
+                   help="Save a progress.png montage of the intermediate images")
     p.add_argument("--progress-grid", type=int, default=PROGRESS_GRID_DEFAULT, help="Grid size N for NxN progress montage")
 
-    p.add_argument("--two-styles", action="store_true", help="Enable two-style blending using a boundary mask")
-    p.add_argument("--styleA", type=str, default=None, help="Path to style A image (inside mask). If omitted, CLI uses default style image.")
-    p.add_argument("--styleB", type=str, default=None, help="Path to style B image (outside mask). Required when --two-styles is used.")
-    p.add_argument("--boundary-mask", type=str, default=None, help="Path to a boundary mask (white=inside for styleA, black=outside for styleB)")
-    p.add_argument("--boundary-feather", type=int, default=20, help="Feather radius (pixels) to smooth the mask boundary")
+    g = p.add_argument_group("mask-guided refinement")
+    g.add_argument("--mask", default=None, help="Path to binary mask image (white=region to refine)")
+    g.add_argument("--full-iters", type=int, default=200, help="Iterations for the coarse full-image pass")
+    g.add_argument("--region-iters", type=int, default=500, help="Iterations for the masked region")
+    g.add_argument("--feather", type=int, default=15, help="Feather radius (pixels) for mask blending")
 
-    return p.parse_args()
+    g = p.add_argument_group("two-style blending")
+    g.add_argument("--two-styles", action="store_true", help="Blend two styles using a boundary mask")
+    g.add_argument("--styleB", default=None, help="Path to style B image (outside the mask)")
+    g.add_argument("--boundary-mask", default=None, help="Path to mask (white=style A, black=style B)")
+    g.add_argument("--boundary-feather", type=int, default=20, help="Feather radius (pixels) to smooth the mask boundary")
 
-if __name__ == "__main__":
-    args = parse_args()
+    args = p.parse_args(argv)
 
     if args.quick:
         args.iters = 50
         args.full_iters = 50
         args.region_iters = 150
-        args.save_every = max(10, args.save_every)
 
-    STYLE_WEIGHT = args.style_weight
-    CONTENT_WEIGHT = args.content_weight
+    if args.two_styles and args.mask:
+        p.error("--mask and --two-styles are separate modes; use one of them")
+    if args.two_styles and not (args.styleB and args.boundary_mask):
+        p.error("--two-styles needs both --styleB and --boundary-mask")
+    if not args.two_styles and (args.styleB or args.boundary_mask):
+        p.error("--styleB and --boundary-mask only apply with --two-styles")
+    if min(args.iters, args.full_iters, args.region_iters, args.print_every, args.progress_grid) < 1:
+        p.error("iteration counts, --print-every and --progress-grid must be at least 1")
+    if args.save_every < 0:
+        p.error("--save-every cannot be negative")
+    for path in (args.content, args.style, args.styleB, args.mask, args.boundary_mask):
+        if path and not os.path.isfile(path):
+            p.error(f"image not found: {path}")
+    return args
 
-    print("Starting Neural Style Transfer (patched). If running on CPU this may be slow.", flush=True)
+def main(argv=None):
+    args = parse_args(argv)
+    os.makedirs(args.output_dir, exist_ok=True)
+    print("Starting Neural Style Transfer. If running on CPU this may be slow.", flush=True)
 
     if args.mask:
-        path = os.path.abspath(os.getcwd())
-        dataset_dir = os.path.join(path, "dataset")
-        os.makedirs(dataset_dir, exist_ok=True)
-        content_fname = "gentlecat.jpg"
-        content_local_path = os.path.join(dataset_dir, content_fname)
-        
-        result_height, result_width = get_result_image_size(content_local_path, RESIZE_HEIGHT)
-
-        model = get_model()
-        base_opt = get_optimizer()
+        result_height, result_width = get_result_image_size(args.content, RESIZE_HEIGHT)
         stylize_with_mask(
-            content_path=content_local_path,
-            style_path=os.path.join(dataset_dir, "abstraction.jpg"),
+            content_path=args.content,
+            style_path=args.style,
             mask_path=args.mask,
-            model=model,
-            base_optimizer=base_opt,
+            model=get_model(),
+            base_optimizer=get_optimizer(),
             full_iters=args.full_iters,
             region_iters=args.region_iters,
             init=args.init,
@@ -604,7 +573,13 @@ if __name__ == "__main__":
             output_dir=args.output_dir,
             show_progress=args.show_progress,
             progress_grid=args.progress_grid,
-            save_every=args.save_every
+            save_every=args.save_every,
+            print_every=args.print_every,
+            content_weight=args.content_weight,
+            style_weight=args.style_weight,
         )
     else:
         run_style_transfer_cli(args)
+
+if __name__ == "__main__":
+    main()
